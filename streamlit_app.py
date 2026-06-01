@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Streamlit Cloud 部署入口
-健康管理和健身教练助手 — RAG 系统
+健康管理 AI 助手 — RAG 系统
+在线 API + 本地微调双模切换，支持流式生成
 """
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -15,26 +16,22 @@ load_dotenv(Path(__file__).parent / ".env")
 
 import streamlit as st
 
-# 导入结构化知识库（优先），回退到扩充版
 try:
     from knowledge_base_structured import get_knowledge_base, get_categories, get_sources, get_total_sections
-    _kb_type = "structured"
 except ImportError:
     from knowledge_base_expanded import get_knowledge_base, get_categories, get_sources
-    _kb_type = "expanded"
     def get_total_sections(): return len(get_knowledge_base())
 
-# 导入新模块
 from retriever import HybridRetriever
 from llm_factory import create_llm, get_model_info
 
 st.set_page_config(
-    page_title="健康管理和健身教练助手",
+    page_title="健康管理 AI 助手",
     page_icon="💪",
     layout="wide",
 )
 
-st.title("💪 健康管理和健身教练助手")
+st.title("💪 健康管理 AI 助手")
 
 # ========== 会话状态 ==========
 if "session_id" not in st.session_state:
@@ -44,7 +41,9 @@ if "messages" not in st.session_state:
 if "llm" not in st.session_state:
     st.session_state.llm = None
 if "model_choice" not in st.session_state:
-    st.session_state.model_choice = "kimi"
+    st.session_state.model_choice = "online"
+if "api_provider" not in st.session_state:
+    st.session_state.api_provider = "deepseek"
 if "kb_initialized" not in st.session_state:
     st.session_state.kb_initialized = False
 if "knowledge_base" not in st.session_state:
@@ -53,16 +52,30 @@ if "retriever" not in st.session_state:
     st.session_state.retriever = None
 if "enable_query_expansion" not in st.session_state:
     st.session_state.enable_query_expansion = False
+if "prev_enable_rerank" not in st.session_state:
+    st.session_state.prev_enable_rerank = True
 
 
-def get_kimi_api_key():
+def get_api_keys():
+    """从环境变量检测可用的 API Key"""
+    keys = {}
+    for name in ["DEEP_SEEK_API_KEY", "DEEPSEEK_API_KEY"]:
+        val = os.getenv(name)
+        if val:
+            keys["deepseek"] = val
+            break
+    for name in ["KIMI_API_KEY", "kimi_general_api_key", "MOONSHOT_API_KEY"]:
+        val = os.getenv(name)
+        if val:
+            keys["kimi"] = val
+            break
     try:
-        api_key = st.secrets.get("kimi_general_api_key") or st.secrets.get("KIMI_API_KEY")
-        if api_key:
-            return api_key
-    except:
+        val = st.secrets.get("kimi_general_api_key") or st.secrets.get("KIMI_API_KEY")
+        if val and "kimi" not in keys:
+            keys["kimi"] = val
+    except Exception:
         pass
-    return os.getenv("kimi_general_api_key") or os.getenv("KIMI_API_KEY") or os.getenv("MOONSHOT_API_KEY")
+    return keys
 
 
 # ========== 侧边栏 ==========
@@ -71,94 +84,79 @@ st.sidebar.title("⚙️ 设置")
 # 模型选择
 st.sidebar.subheader("🧠 模型选择")
 model_choice = st.sidebar.radio(
-    "选择推理模型",
-    options=["kimi", "local", "finetuned"],
+    "选择推理模式",
+    options=["online", "finetuned"],
     format_func=lambda x: {
-        "kimi": "Kimi API (在线)",
-        "local": "Qwen2.5-7B 通用模型 (本地)",
-        "finetuned": "⭐ 健康健身微调模型 (本地)"
+        "online": "☁️ 在线 API",
+        "finetuned": "🖥️ 本地微调模型 (LoRA v2)"
     }[x],
     index=0,
     key="model_radio"
 )
-if model_choice != st.session_state.model_choice:
-    st.session_state.model_choice = model_choice
-    st.session_state.llm = None
 
-if model_choice in ("local", "finetuned"):
-    default_path = "models/qwen2.5-7b-instruct-q4_k_m.gguf" if model_choice == "local" else "models/health-fitness-7b-q4_k_m.gguf"
-    local_model_path = st.sidebar.text_input(
-        "本地模型路径",
-        value=default_path,
-        help="GGUF 格式模型文件路径"
-    )
-    st.sidebar.caption("⚠️ 需要 4GB+ 内存 | 首次运行需下载模型")
+# 在线模式：API 提供商选择
+api_provider = "deepseek"
+api_key = None
+
+if model_choice == "online":
+    available_keys = get_api_keys()
+    provider_options = []
+    if "deepseek" in available_keys:
+        provider_options.append("deepseek")
+    if "kimi" in available_keys:
+        provider_options.append("kimi")
+
+    if provider_options:
+        api_provider = st.sidebar.radio(
+            "API 提供商",
+            options=provider_options,
+            format_func=lambda x: {"deepseek": "DeepSeek", "kimi": "Kimi (月之暗面)"}[x],
+            index=0,
+            key="provider_radio"
+        )
+        api_key = available_keys[api_provider]
+
+# 状态提示占位：两种模式的提示统一显示在此处
+status_slot = st.sidebar.empty()
+
+# 根据当前模式渲染状态：在线缺 Key / 本地缺 GPU 在此一并展示
+if model_choice == "online" and not api_key:
+    with status_slot.container():
+        st.warning("⚠️ 未检测到 API Key")
+        st.caption("请在环境变量中配置 DEEP_SEEK_API_KEY 或 KIMI_API_KEY")
+elif model_choice == "finetuned":
+    import torch
+    if not torch.cuda.is_available():
+        with status_slot.container():
+            st.error("❌ 未检测到 GPU（CUDA 不可用）")
+            st.caption("本地 7B 模型需要 GPU 才能用 4-bit 量化加载。请检查 NVIDIA 驱动或关闭占用显存的程序后重试。")
+
+# 模型切换时重置 LLM
+if model_choice != st.session_state.model_choice or api_provider != st.session_state.api_provider:
+    st.session_state.model_choice = model_choice
+    st.session_state.api_provider = api_provider
+    st.session_state.llm = None
 
 # 检索选项
 st.sidebar.subheader("🔍 检索设置")
 enable_rerank = st.sidebar.checkbox("启用重排序 (CrossEncoder)", value=True,
     help="BM25召回后使用CrossEncoder精排Top-3")
-st.session_state.enable_query_expansion = st.sidebar.checkbox("启用查询扩展",
-    value=False, help="用LLM扩展用户问题关键词以提高召回率")
 
-# 系统信息
-st.sidebar.subheader("📊 系统信息")
-info = get_model_info(model_choice)
-st.sidebar.info(
-    f"基于 RAG 技术的健康管理和健身教练智能问答系统\n\n"
-    f"当前模型：{info['name']}\n"
-    f"模型详情：{info['model']}\n"
-    f"上下文：{info['context']}\n"
-    f"训练方式：{info['training']}\n\n"
-    f"RAG 方式：BM25 + {'CrossEncoder重排' if enable_rerank else '关键词检索'}"
+# 修复检索器实时切换
+if enable_rerank != st.session_state.prev_enable_rerank:
+    st.session_state.prev_enable_rerank = enable_rerank
+    st.session_state.retriever = None
+    st.sidebar.info("检索设置已更新，下次提问生效")
+
+st.session_state.enable_query_expansion = st.sidebar.checkbox(
+    "启用查询扩展 (⚠️ 会额外消耗 10-20 秒)",
+    value=False,
+    help="用LLM扩展用户问题关键词以提高召回率"
 )
 
-# 微调数据展示
-if model_choice == "finetuned":
-    from llm_factory import get_training_summary
-    train_sum = get_training_summary()
-    if train_sum["ready"]:
-        with st.sidebar.expander("📊 微调数据集详情", expanded=True):
-            st.markdown(f"""
-**数据集规模**
-- 训练集: {train_sum['train_samples']} 条
-- 验证集: {train_sum['val_samples']} 条
-- 总计: {train_sum['total_samples']} 条
-
-**基座模型**: Qwen2.5-7B-Instruct
-**微调方法**: QLoRA (r=16, alpha=32)
-**训练轮数**: 3 epochs
-**学习率**: 2e-4
-
-**数据来源**
-- {len(train_sum['categories'])} 个知识分类
-- {len(train_sum['sources'])} 个权威来源
-""")
-    else:
-        with st.sidebar.expander("📊 微调说明"):
-            st.markdown("""
-**微调流程**:
-1. 运行 `scripts/build_finetune_data.py` 构建数据集
-2. 运行 `scripts/finetune_lora.py` 进行 LoRA 微调
-3. 导出 GGUF 格式模型到 `models/` 目录
-4. 选择"微调模型"模式即可使用
-
-**推荐**: Google Colab (免费 T4 GPU)
-""")
-
-# 知识库信息
-st.sidebar.subheader("📚 权威知识库")
+# 知识库状态
 if st.session_state.kb_initialized:
-    section_count = get_total_sections()
-    doc_count = len(st.session_state.knowledge_base)
-    st.sidebar.write(f"✅ {doc_count} 篇文档 | {section_count} 个结构化章节")
-    st.sidebar.write(f"📂 {len(get_categories())} 个分类")
-
-    if st.sidebar.checkbox("展开来源列表"):
-        sources = get_sources()
-        for source, info_dict in list(sources.items())[:10]:
-            st.sidebar.write(f"- **{source}**")
-            st.sidebar.caption(f"  {info_dict['type']} ({info_dict['count']}篇)")
+    st.sidebar.caption(f"📚 {len(st.session_state.knowledge_base)} 篇文档 | {get_total_sections()} 章节")
 
 if st.sidebar.button("🗑️ 清空对话"):
     st.session_state.messages = []
@@ -169,9 +167,6 @@ def init_kb():
     if not st.session_state.kb_initialized:
         st.session_state.knowledge_base = get_knowledge_base()
         st.session_state.kb_initialized = True
-        doc_count = len(st.session_state.knowledge_base)
-        sec_count = get_total_sections()
-        st.sidebar.success(f"📚 知识库已加载 ({doc_count}篇/{sec_count}章节)")
 
 
 def init_retriever():
@@ -181,27 +176,31 @@ def init_retriever():
                 st.session_state.knowledge_base,
                 enable_rerank=enable_rerank
             )
-            st.sidebar.success("🔍 BM25 检索已启用")
         except Exception as e:
             st.sidebar.warning(f"检索器初始化失败: {e}")
 
 
 def init_llm():
     if st.session_state.llm is None:
-        api_key = get_kimi_api_key()
-        if not api_key and model_choice == "kimi":
-            st.sidebar.error("❌ 未找到 Kimi API Key")
-            return
         try:
+            if model_choice == "finetuned":
+                import torch
+                if not torch.cuda.is_available():
+                    return  # GPU 不可用，状态占位已显示错误
+            if model_choice == "online" and not api_key:
+                return  # 无 API Key，状态占位已显示警告
+
             st.session_state.llm = create_llm(
                 model_choice,
                 api_key=api_key,
-                local_model_path=local_model_path if model_choice == "local" else None
+                api_provider=api_provider,
             )
             if st.session_state.llm:
-                st.sidebar.success(f"✅ {info['name']} 已连接")
+                info = get_model_info(model_choice, api_provider)
+                # 复用同一状态占位，避免在不同位置出现额外提示
+                status_slot.success(f"✅ {info['name']}")
         except Exception as e:
-            st.sidebar.error(f"模型初始化失败: {e}")
+            status_slot.error(f"❌ 模型初始化失败: {e}")
 
 
 init_kb()
@@ -218,7 +217,6 @@ def build_rag_prompt(user_query, relevant_docs):
     context_parts = []
     for i, doc in enumerate(relevant_docs, 1):
         display_content = doc.get('content', '')
-        # 如果有sections，优先展示最匹配的那个
         sections = doc.get('sections', [])
         if sections and doc.get('_matched_section'):
             for s in sections:
@@ -241,61 +239,52 @@ def build_rag_prompt(user_query, relevant_docs):
 {user_query}
 
 【回答要求】
-1. 优先使用知识库中的信息进行回答
-2. 如知识库中有相关信息，请引用并详细解释
-3. 回答要专业、详细、实用
-4. 使用友好的语气，鼓励用户
-5. 在回答末尾列出参考的资料编号
+1. 只回答当前这一个用户问题，不要生成其他问题或模拟对话
+2. 优先使用知识库中的信息进行回答
+3. 如知识库中有相关信息，请引用并详细解释
+4. 回答要专业、详细、实用
+5. 使用友好的语气，鼓励用户
+6. 在回答末尾列出参考的资料编号
+7. 禁止在回答中出现"【用户提问】""【回答】"等多轮对话格式
 """
 
 
-def get_response(user_query, history):
-    if st.session_state.llm is None:
-        return "抱歉，模型未初始化，请检查设置。", []
+def do_retrieve(user_query):
+    """执行检索，返回相关文档"""
+    search_query = user_query
+    if st.session_state.enable_query_expansion:
+        search_query = expand_query(st.session_state.llm, user_query)
 
-    try:
-        # 查询扩展
-        search_query = user_query
-        if st.session_state.enable_query_expansion:
-            with st.spinner("扩展查询..."):
-                search_query = expand_query(st.session_state.llm, user_query)
+    relevant_docs = []
+    if st.session_state.retriever:
+        relevant_docs = st.session_state.retriever.retrieve(
+            search_query, top_k=3, recall_k=10
+        )
+    if not relevant_docs:
+        relevant_docs = st.session_state.knowledge_base[:3]
+    return relevant_docs
 
-        # 检索
-        relevant_docs = []
-        if st.session_state.retriever:
-            relevant_docs = st.session_state.retriever.retrieve(
-                search_query, top_k=3, recall_k=10
-            )
 
-        if not relevant_docs:
-            relevant_docs = st.session_state.knowledge_base[:3]
+def build_messages(user_query, relevant_docs, history):
+    """构建 LLM 消息列表"""
+    history_text = ""
+    if history:
+        parts = []
+        for msg in history:
+            role = "用户" if msg["role"] == "user" else "助手"
+            parts.append(f"{role}: {msg['content']}")
+        history_text = "\n".join(parts)
 
-        # 构建对话历史
-        history_text = ""
-        if history:
-            parts = []
-            for msg in history:
-                role = "用户" if msg["role"] == "user" else "助手"
-                parts.append(f"{role}: {msg['content']}")
-            history_text = "\n".join(parts)
+    rag_prompt = build_rag_prompt(user_query, relevant_docs)
+    if history_text:
+        rag_prompt = f"对话历史：\n{history_text}\n\n---\n\n{rag_prompt}"
 
-        # 构建 Prompt
-        rag_prompt = build_rag_prompt(user_query, relevant_docs)
+    system_prompt = "你是一位专业、友好的健康管理和健身教练助手。基于知识库内容回答当前问题，末尾标注参考编号。只回答当前问题，不要生成额外的问答对或多轮对话内容。"
 
-        if history_text:
-            rag_prompt = f"对话历史：\n{history_text}\n\n---\n\n{rag_prompt}"
-
-        system_prompt = "你是一位专业、友好的健康管理和健身教练助手。基于知识库内容回答问题，末尾标注参考编号。"
-
-        result = st.session_state.llm.invoke([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=rag_prompt)
-        ])
-
-        return result.content, relevant_docs
-
-    except Exception as e:
-        return f"生成回答时出错：{str(e)}", []
+    return [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=rag_prompt)
+    ]
 
 
 # ========== 主界面 ==========
@@ -308,40 +297,61 @@ if prompt := st.chat_input("请输入您的健康或健身问题..."):
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    with st.spinner("正在思考中..."):
-        answer, context_docs = get_response(prompt, st.session_state.messages[:-1])
+    with st.chat_message("assistant"):
+        # 阶段1：检索
+        with st.status("🔍 正在检索相关知识...", expanded=False) as status:
+            context_docs = do_retrieve(prompt)
+            status.update(
+                label=f"✅ 检索完成，找到 {len(context_docs)} 篇相关资料",
+                state="complete"
+            )
 
-        with st.chat_message("assistant"):
-            st.markdown(answer)
+        # 阶段2：生成回答
+        messages = build_messages(prompt, context_docs, st.session_state.messages[:-1])
+        start_time = time.time()
 
-            if context_docs:
-                with st.expander("📚 参考资料（权威来源）"):
-                    for i, doc in enumerate(context_docs, 1):
-                        sim = doc.get('similarity', 0)
-                        source = doc.get('source', '未知来源')
-                        source_url = doc.get('source_url', '')
-                        source_type = doc.get('source_type', '')
+        if st.session_state.llm is None:
+            # 模型未就绪：提前给出明确提示，避免 NoneType.invoke 报错
+            st.error("❌ 模型未就绪，无法生成回答。请检查侧边栏的模型状态。")
+            full_answer = "模型未就绪。"
+        elif model_choice == "finetuned":
+            # 本地微调模式：流式生成
+            answer_container = st.empty()
+            full_answer = ""
+            try:
+                for chunk in st.session_state.llm.stream(messages):
+                    # AIMessageChunk 使用 content 属性获取文本
+                    text = getattr(chunk, 'content', '')
+                    full_answer += text
+                    answer_container.markdown(full_answer + "▌")
+                answer_container.markdown(full_answer)
+            except Exception as e:
+                st.error(f"生成回答时出错：{str(e)}")
+                full_answer = "抱歉，生成回答时出错。"
+        else:
+            # 在线 API 模式：普通生成
+            with st.spinner("🧠 正在生成回答..."):
+                try:
+                    result = st.session_state.llm.invoke(messages)
+                    full_answer = result.content
+                    st.markdown(full_answer)
+                except Exception as e:
+                    st.error(f"生成回答时出错：{str(e)}")
+                    full_answer = "抱歉，生成回答时出错。"
 
-                        display_content = doc.get('content', '')[:200]
+        elapsed = time.time() - start_time
+        st.caption(f"⏱️ 生成耗时: {elapsed:.1f}秒")
 
-                        st.markdown(f"**资料 {i}: {doc['title']}** (相关度: {sim:.2f})")
-                        st.caption(f"🏛️ 来源: {source} | {source_type}")
-                        if source_url:
-                            st.caption(f"🔗 [查看原文]({source_url})")
+        # 参考资料
+        if context_docs:
+            with st.expander("📚 参考资料"):
+                for i, doc in enumerate(context_docs, 1):
+                    sim = doc.get('similarity', 0)
+                    source = doc.get('source', '未知来源')
+                    st.markdown(f"**{i}. {doc['title']}** (相关度: {sim:.2f})")
+                    st.caption(f"来源: {source}")
+                    st.markdown("---")
 
-                        # 显示 key_points
-                        key_points = doc.get('key_points', [])
-                        if key_points:
-                            st.caption(f"📌 关键要点: {'、'.join(key_points[:4])}")
+        st.session_state.messages.append({"role": "assistant", "content": full_answer})
 
-                        st.caption(display_content + ("..." if len(doc.get('content', '')) > 200 else ""))
-                        st.markdown("---")
-
-        st.session_state.messages.append({"role": "assistant", "content": answer})
-
-st.markdown("---")
-st.caption(
-    "💡 系统使用 RAG 技术，通过 BM25 检索 + CrossEncoder 重排序，"
-    "将最相关的知识库文档注入 Prompt 后由 LLM 生成专业健康与健身建议。"
-    f"知识库已结构化为 {get_total_sections()} 个检索单元。"
-)
+st.caption("RAG 检索增强 · BM25 + CrossEncoder 重排 · 知识库驱动")

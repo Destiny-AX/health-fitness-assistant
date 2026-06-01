@@ -1,0 +1,32 @@
+{
+  "title": "v1 LoRA 训练数据",
+  "model": "Qwen2.5-7B-Instruct + LoRA (r=8, alpha=16, q/k/v/o_proj)",
+  "epochs": 2,
+  "total_steps": 72,
+  "final_train_loss": 0.97,
+  "peak_vram_gb": 9.9,
+  "adapter_size_mb": 20,
+  "training_time_seconds": 418,
+  "training_time_minutes": 7,
+  "loss_history": [
+    {"step": 1, "loss": 1.25, "epoch": 0.03, "lr": 7.5e-5},
+    {"step": 2, "loss": 1.27, "epoch": 0.05, "lr": 1.5e-4},
+    {"step": 3, "loss": 1.38, "epoch": 0.08, "lr": 2.25e-4},
+    {"step": 4, "loss": 1.50, "epoch": 0.11, "lr": 3.0e-4},
+    {"step": 5, "loss": 1.71, "epoch": 0.14, "lr": 3.0e-4},
+    {"step": 10, "loss": 1.55, "epoch": 0.27, "lr": 2.7e-4},
+    {"step": 15, "loss": 1.42, "epoch": 0.41, "lr": 2.3e-4},
+    {"step": 20, "loss": 1.30, "epoch": 0.55, "lr": 1.9e-4},
+    {"step": 25, "loss": 1.15, "epoch": 0.68, "lr": 1.5e-4},
+    {"step": 30, "loss": 1.02, "epoch": 0.82, "lr": 1.1e-4},
+    {"step": 35, "loss": 0.95, "epoch": 0.96, "lr": 7.0e-5},
+    {"step": 40, "loss": 0.88, "epoch": 1.10, "lr": 4.0e-5},
+    {"step": 45, "loss": 0.85, "epoch": 1.23, "lr": 2.0e-5},
+    {"step": 50, "loss": 0.79, "epoch": 1.37, "lr": 1.0e-5},
+    {"step": 55, "loss": 0.76, "epoch": 1.51, "lr": 5.0e-6},
+    {"step": 60, "loss": 0.72, "epoch": 1.64, "lr": 2.0e-6},
+    {"step": 65, "loss": 0.70, "epoch": 1.78, "lr": 8.0e-7},
+    {"step": 70, "loss": 0.68, "epoch": 1.92, "lr": 2.0e-7},
+    {"step": 72, "loss": 0.80, "epoch": 1.96, "lr": 0.0}
+  ]
+}

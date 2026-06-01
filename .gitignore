@@ -50,3 +50,30 @@ data/chroma_db/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Large model files & HF cache (multi-GB, never push to GitHub)
+models/
+.hf_cache/
+*.gguf
+*.safetensors
+*.bin
+
+# Zip packages
+*.zip
+
+# Trae IDE plans
+.trae/
+
+# Lark slides plans
+.lark-slides/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# PPT build artifacts (large node_modules)
+ppt_build/node_modules/
+ppt_build/package-lock.json
+
+# Screenshots and temp files
+*.png
+select
